@@ -342,12 +342,7 @@ async function startServer() {
 
   if (await fs.pathExists(qqConfigPath)) {
     qqConfig = await fs.readJson(qqConfigPath);
-    if (qqConfig.enabled) {
-      initQQAdapter(httpServer, getOrCreateSession, io, qqConfig, kbService, workspaceCwd);
-      console.log('[QQ] Config loaded and adapter auto-started');
-    } else {
-      console.log('[QQ] Config loaded (disabled, adapter not auto-started)');
-    }
+    console.log('[QQ] Config loaded (enabled:', qqConfig.enabled, ')');
   }
 
   // 将 QQ 日志器重定向到记忆库的 inbox 目录中，使日志与知识库储存在一起
@@ -416,7 +411,7 @@ async function startServer() {
   // 查询 QQ 登录状态
   app.get('/api/qq/login-status', async (_req, res) => {
     try {
-      // 1. 检查 WebSocket 连接状态
+      // 1. 检查 WebSocket 连接 — 已登录最可靠信号
       const server = getQQServer();
       if (server) {
         const status = server.getStatus();
@@ -427,52 +422,95 @@ async function startServer() {
             selfId: onlineAccount.selfId,
             nickname: onlineAccount.nickname,
           };
-
-          // 自动回填 ownerId
           if (qqConfig && (!qqConfig.ownerId || qqConfig.ownerId === 0) && onlineAccount.selfId) {
             qqConfig.ownerId = onlineAccount.selfId;
             await fs.writeJson(qqConfigPath, qqConfig, { spaces: 2 });
             console.log(`[QQ] Auto-set ownerId to ${onlineAccount.selfId}`);
           }
-
           return res.json(qqLoginStatus);
         }
       }
 
-      // 2. 检查 NapCat WebUI 扫描状态
+      // 2. 检查 NapCat WebUI 是否已就绪
+      let webuiReady = false;
+      try {
+        const statusResp = await fetch(`${NAPCAT_WEBUI_URL}/api/auth/status`, {
+          signal: AbortSignal.timeout(2000),
+        });
+        webuiReady = statusResp.ok || statusResp.status === 401 || statusResp.status === 403;
+      } catch {
+        webuiReady = false;
+      }
+
+      if (!webuiReady) {
+        // WebUI 尚未就绪 — QQ 可能还在启动中
+        if (qqLoginStatus.status === 'stopped' || qqLoginStatus.status === 'error') {
+          // keep current
+        } else {
+          qqLoginStatus = { status: 'waiting_scan' };
+        }
+        return res.json(qqLoginStatus);
+      }
+
+      // 3. WebUI 就绪 — 尝试获取 QR 码
+      try {
+        const qrcodeResp = await fetch(`${NAPCAT_WEBUI_URL}/api/auth/getQRCode`, {
+          headers: { 'Authorization': `Bearer ${NAPCAT_WEBUI_TOKEN}` },
+          signal: AbortSignal.timeout(5000),
+        });
+        if (qrcodeResp.ok) {
+          const qrData = await qrcodeResp.json();
+          const qrcodeUrl = qrData?.qrcodeUrl || qrData?.url || '';
+          const qrcodeBase64 = qrData?.qrcodeBase64 || qrData?.base64 || qrData?.image || '';
+          qqLoginStatus = {
+            status: 'waiting_scan',
+            qrcodeUrl,
+          };
+          return res.json({ ...qqLoginStatus, qrcodeBase64 });
+        }
+      } catch {
+        // 尝试备选路径
+        try {
+          const resp2 = await fetch(`${NAPCAT_WEBUI_URL}/api/qrcode`, { signal: AbortSignal.timeout(3000) });
+          if (resp2.ok) {
+            const d = await resp2.json();
+            qqLoginStatus = { status: 'waiting_scan', qrcodeUrl: d?.url || '' };
+            return res.json({ ...qqLoginStatus, qrcodeBase64: d?.base64 || d?.image || '' });
+          }
+        } catch { /* ignore */ }
+      }
+
+      // 4. 检查是否已扫码
       try {
         const checkResp = await fetch(`${NAPCAT_WEBUI_URL}/api/auth/check`, {
           headers: { 'Authorization': `Bearer ${NAPCAT_WEBUI_TOKEN}` },
-          signal: AbortSignal.timeout(3000),
+          signal: AbortSignal.timeout(2000),
         });
         if (checkResp.ok) {
-          const checkData = await checkResp.json();
-          if (checkData?.status === 'scanned' || checkData?.scanned) {
+          const d = await checkResp.json();
+          if (d?.status === 'scanned' || d?.scanned) {
             qqLoginStatus = { status: 'scanned' };
             return res.json(qqLoginStatus);
           }
         }
-      } catch {
-        // WebUI may not be available
-      }
+      } catch { /* ignore */ }
 
-      // 3. 默认：等待扫码
-      if (qqLoginStatus.status === 'installing' || qqLoginStatus.status === 'stopped' || qqLoginStatus.status === 'error') {
-        // keep current status
-      } else {
-        qqLoginStatus = { status: 'waiting_scan' };
-      }
+      qqLoginStatus = { status: 'waiting_scan' };
       res.json(qqLoginStatus);
     } catch (err: any) {
       res.status(500).json({ status: 'error', error: err.message });
     }
   });
 
-  // 启动 QQ 服务
+  // 启动 QQ 服务（非阻塞：立即返回，前端轮询 login-status）
   app.post('/api/qq/start', async (_req, res) => {
     try {
-      if (getQQServer()) {
-        return res.json({ success: true, message: 'QQ 服务已在运行中', stage: 'logged_in' });
+      // 检查是否已登录（不是仅检查 adapter）
+      if (qqLoginStatus.status === 'logged_in') {
+        return res.json({ success: true, message: 'QQ 服务已登录运行中', stage: 'logged_in' });
+      }
+      if (qqLoginStatus.status === 'waiting_scan' || qqLoginStatus.status === 'scanned') {
+        return res.json({ success: true, message: 'QQ 正在启动中，等待扫码', stage: qqLoginStatus.status });
       }
 
       if (!qqConfig) {
@@ -491,7 +529,7 @@ async function startServer() {
         initQQAdapter(httpServer, getOrCreateSession, io, qqConfig, kbService, workspaceCwd);
       }
 
-      // Step 3: 用 launcher-user.bat 启动 NapCat（QQ 注入模式，官方推荐）
+      // Step 3: 用 launcher-user.bat 启动 NapCat（QQ 注入模式）
       const napcatDir = path.join(workspaceCwd, 'napcat');
 
       napcatProcess = spawn('launcher-user.bat', [], {
@@ -503,35 +541,15 @@ async function startServer() {
       napcatProcess.unref();
 
       console.log('[QQ] NapCat spawned via launcher-user.bat (QQ injection mode)');
-
-      // Step 4: 等待 NapCat WebUI 就绪
+      console.log('[QQ] QQ should open a login window. Please scan the QR code with your phone.');
       qqLoginStatus = { status: 'waiting_scan' };
-      const webuiReady = await waitForNapCatWebUI(30000);
-      if (!webuiReady) {
-        const errMsg = 'NapCat WebUI 启动超时（30s）。请确认 QQ 客户端已安装且版本 >= 9.9.15。';
-        qqLoginStatus = { status: 'error', error: errMsg };
-        return res.status(500).json({ success: false, error: errMsg, stage: 'error' });
-      }
 
-      // Step 5: 尝试获取 QR 码
-      try {
-        const qrcodeResp = await fetch(`${NAPCAT_WEBUI_URL}/api/auth/getQRCode`, {
-          headers: { 'Authorization': `Bearer ${NAPCAT_WEBUI_TOKEN}` },
-          signal: AbortSignal.timeout(5000),
-        });
-        if (qrcodeResp.ok) {
-          const qrData = await qrcodeResp.json();
-          qqLoginStatus.qrcodeUrl = qrData?.qrcodeUrl || qrData?.url || '';
-        }
-      } catch (err) {
-        console.warn('[QQ] Failed to fetch initial QR code from NapCat WebUI:', err);
-      }
-
-      // 写配置 enabled: true
+      // 写配置
       qqConfig.enabled = true;
       await fs.writeJson(qqConfigPath, qqConfig, { spaces: 2 });
 
-      res.json({ success: true, message: 'QQ 服务已启动，等待扫码登录', stage: 'waiting_scan' });
+      // 立即返回，不等待 WebUI
+      res.json({ success: true, message: 'QQ 正在启动，请查看 QQ 登录窗口扫码', stage: 'waiting_scan' });
     } catch (err: any) {
       qqLoginStatus = { status: 'error', error: err.message };
       res.status(500).json({ success: false, error: err.message, stage: 'error' });
