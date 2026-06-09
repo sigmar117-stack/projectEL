@@ -516,6 +516,8 @@ async function startServer() {
       }
 
       const napcatDir = path.join(workspaceCwd, 'napcat');
+      // 无中文的目录链接 — 所有传给 NapCat/QQ 进程的路径用这个，避免 ANSI 编码损毁中文
+      const napcatSafeDir = 'E:\\projectEL\\napcat';
 
       // Step 1: 读取 QQ 安装路径（从注册表）
       const qqUninstallKey = 'HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\QQ';
@@ -552,11 +554,10 @@ async function startServer() {
         }
       }
 
-      // Step 3: 写 loadNapCat.js（UTF-8 编码，避开 bat echo 的中文乱码）
-      // NapCat 会在 QQ 进程里 import 这个文件
+      // Step 3: 写 loadNapCat.js（使用无中文路径，避免 ANSI 编码问题）
       const loadNapCatPath = path.join(napcatDir, 'loadNapCat.js');
-      // mjsPath 中的反斜杠转换为正斜杠，并转为 file:// URL
-      const mjsUrl = 'file:///' + mjsPath.replace(/\\/g, '/');
+      const safeMjsPath = path.join(napcatSafeDir, 'napcat.mjs');
+      const mjsUrl = 'file:///' + safeMjsPath.replace(/\\/g, '/');
       const loadNapCatContent = `(async () => {await import("${mjsUrl}")})()\n`;
       await fs.writeFile(loadNapCatPath, loadNapCatContent, 'utf-8');
       console.log('[QQ] Wrote loadNapCat.js ->', mjsUrl);
@@ -581,25 +582,29 @@ async function startServer() {
         }
       }
 
-      // 用 NapCat 自带的 qqnt.json（verHash 正确），而不是项目外层的旧文件
-      const patchPkgPath = path.join(napcatDir, 'napcat', 'qqnt.json');
+      // 用 NapCat 自带的 qqnt.json（verHash 正确），使用无中文路径
+      const safePatchPkg = path.join(napcatSafeDir, 'napcat', 'qqnt.json');
+      const safeLoadNapCat = path.join(napcatSafeDir, 'loadNapCat.js');
+      const safeHookDll = path.join(napcatSafeDir, 'NapCatWinBootHook.dll');
+      const safeBootExe = path.join(napcatSafeDir, 'NapCatWinBootMain.exe');
 
       const env: Record<string, string> = {
         ...process.env as Record<string, string>,
-        NAPCAT_PATCH_PACKAGE: patchPkgPath,
-        NAPCAT_LOAD_PATH: loadNapCatPath,
-        NAPCAT_INJECT_PATH: hookDll,
-        NAPCAT_LAUNCHER_PATH: bootExe,
-        NAPCAT_MAIN_PATH: mjsPath,
-        // 把 QQ 版本资源目录加入 PATH，确保 DLL 找得到
-        PATH: `${napcatDir};${qqVersionResDir};${qqDir};${process.env.PATH || ''}`,
+        NAPCAT_PATCH_PACKAGE: safePatchPkg,
+        NAPCAT_LOAD_PATH: safeLoadNapCat,
+        NAPCAT_INJECT_PATH: safeHookDll,
+        NAPCAT_LAUNCHER_PATH: safeBootExe,
+        NAPCAT_MAIN_PATH: safeMjsPath,
+        // 把 napcat 和 QQ 版本目录加入 PATH
+        PATH: `${napcatSafeDir};${qqVersionResDir};${qqDir};${process.env.PATH || ''}`,
       };
 
-      console.log('[QQ] Patch package:', patchPkgPath);
+      console.log('[QQ] Patch package:', safePatchPkg);
       console.log('[QQ] QQ version res dir:', qqVersionResDir);
+      console.log('[QQ] Safe napcat dir:', napcatSafeDir);
 
       napcatProcess = spawn(bootExe, [qqExePath, hookDll], {
-        cwd: napcatDir,
+        cwd: napcatSafeDir,
         env,
         stdio: 'ignore',
         detached: true,
