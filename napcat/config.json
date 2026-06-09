@@ -1,10 +1,10 @@
 {
-    "baseVersion":  "9.9.26-44343",
-    "curVersion":  "9.9.26-44343",
+    "baseVersion":  "9.9.26-44725",
+    "curVersion":  "9.9.26-44725",
     "prevVersion":  "",
     "onErrorVersions":  [
 
                         ],
-    "buildId":  "44343",
+    "buildId":  "44725",
     "unzipRetryCount":  0
 }
