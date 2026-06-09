@@ -18,6 +18,8 @@ interface QQBotConfig {
   wsPath: string;
   accessToken: string;
   dedicatedPresetId: string;
+  ownerId: number;
+  ownerOnly: boolean;
   maxGroupContextMessages: number;
   rateLimit: { maxMessages: number; windowSeconds: number };
   triggerKeywords: string[];
@@ -754,6 +756,7 @@ class QQAIService {
   private chatRefiner: ChatRefiner;
   private quizService: QuizService;
   private sessionLocks: Map<string, Promise<void>> = new Map();
+  private ownerId: number = 0;
 
   constructor(
     getOrCreateSession: (sessionId: string, presetId?: string) => Promise<any>,
@@ -773,6 +776,7 @@ class QQAIService {
       config.quiz.xpPerGrade,
       config.quiz.questionsPerRound,
     );
+    this.ownerId = config.ownerId || 0;
   }
 
   private async runQueue<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
@@ -827,6 +831,16 @@ class QQAIService {
     });
   }
 
+  private isOwner(userId: number): boolean {
+    if (!this.config.ownerOnly) return true;
+    if (this.ownerId === 0) return true; // 未配置时兼容旧行为
+    return userId === this.ownerId;
+  }
+
+  updateOwnerId(ownerId: number): void {
+    this.ownerId = ownerId;
+  }
+
   isQuizActive(groupId: number): boolean {
     return this.quizService.isActive(groupId);
   }
@@ -878,14 +892,215 @@ class QQAIService {
         break;
 
       case '/help':
-        response = `📚 可用命令：
-/quiz-start - 开始一轮知识测验 (仅限群聊)
-/quiz-stop - 提前终止测验 (仅限群聊)
-/quiz-stats - 查看测验状态 (仅限群聊)
-/help - 显示此帮助
+        response = `🤖 **QQ 私人助理 · 可用命令**
 
-直接向我发送消息提问即可进行私聊学习！`;
+📋 **信息整理**
+/collect <群号>  - 整理指定群的近期讨论要点
+/summary <群号>  - 总结指定群的本周讨论
+/find <关键词>   - 在所有群聊中搜索关键词
+/daily            - 生成今日所有群聊摘要
+/stop-collect <群号> - 停止收集并清除指定群缓存
+
+📝 **学习测验** (仅群聊)
+/quiz-start       - 开始知识测验
+/quiz-stop        - 终止测验
+/quiz-stats       - 查看测验统计
+
+💬 直接发送消息即可与我自由对话！`;
         break;
+
+      case '/collect': {
+        const targetGroupId = parts[1] ? parseInt(parts[1]) : (groupId || 0);
+        if (targetGroupId > 0) {
+          const ctx = this.getGroupContext(targetGroupId);
+          if (ctx.recentMessages.length === 0) {
+            response = `📭 群 ${targetGroupId} 暂无缓存的聊天记录。请先让我加入该群并等待消息收集。`;
+          } else {
+            response = '🔄 正在整理群聊要点，请稍候...';
+            // 异步整理，先回复确认
+            const sendFn = groupId
+              ? (msg: string) => conn.sendApiCall('send_group_msg', { group_id: groupId!, message: msg })
+              : (msg: string) => conn.sendApiCall('send_private_msg', { user_id: userId, message: msg });
+
+            const sessionId = this.getSessionId(selfId);
+            const session = await this.getOrCreateSession(sessionId, this.config.dedicatedPresetId);
+            this.activeSessions.set(sessionId, session);
+
+            const msgList = ctx.recentMessages.slice(-30).map(m =>
+              `[${new Date(m.timestamp).toLocaleTimeString()}] ${m.nickname}: ${m.text}`
+            ).join('\n');
+
+            const prompt = `请分析以下群聊记录，整理出讨论要点：
+
+---
+${msgList}
+---
+
+请用中文回复，格式：
+📋 **群聊讨论要点整理**
+1. **话题1**: 简述
+2. **话题2**: 简述
+...`;
+
+            try {
+              const aiResponse = await this.collectResponse(session, sessionId, prompt);
+              if (aiResponse) {
+                await sendFn(aiResponse);
+              } else {
+                await sendFn('⚠️ 整理失败，请稍后重试。');
+              }
+            } catch (err) {
+              console.error('[QQ] /collect error:', err);
+              await sendFn(`⚠️ 整理出错: ${String(err).slice(0, 100)}`).catch(() => {});
+            }
+            return;
+          }
+        } else {
+          response = '⚠️ 请指定群号: /collect <群号>';
+        }
+        break;
+      }
+
+      case '/summary': {
+        const targetGroupId = parts[1] ? parseInt(parts[1]) : (groupId || 0);
+        if (targetGroupId > 0) {
+          const ctx = this.getGroupContext(targetGroupId);
+          if (ctx.recentMessages.length === 0) {
+            response = `📭 群 ${targetGroupId} 暂无聊天记录缓存。`;
+          } else {
+            response = '🔄 正在生成周度总结，请稍候...';
+            const sendFn = groupId
+              ? (msg: string) => conn.sendApiCall('send_group_msg', { group_id: groupId!, message: msg })
+              : (msg: string) => conn.sendApiCall('send_private_msg', { user_id: userId, message: msg });
+
+            const sessionId = this.getSessionId(selfId);
+            const session = await this.getOrCreateSession(sessionId, this.config.dedicatedPresetId);
+            this.activeSessions.set(sessionId, session);
+
+            const msgList = ctx.recentMessages.slice(-50).map(m =>
+              `[${new Date(m.timestamp).toLocaleTimeString()}] ${m.nickname}: ${m.text}`
+            ).join('\n');
+
+            const prompt = `请对以下群聊记录进行总结：
+
+---
+${msgList}
+---
+
+请用中文回复，格式：
+📊 **群聊总结**
+- **活跃成员**: ...
+- **主要话题**: ...
+- **重要决策/结论**: ...
+- **待办事项**: ...`;
+
+            try {
+              const aiResponse = await this.collectResponse(session, sessionId, prompt);
+              if (aiResponse) {
+                await sendFn(aiResponse);
+              } else {
+                await sendFn('⚠️ 总结失败，请稍后重试。');
+              }
+            } catch (err) {
+              console.error('[QQ] /summary error:', err);
+              await sendFn(`⚠️ 总结出错: ${String(err).slice(0, 100)}`).catch(() => {});
+            }
+            return;
+          }
+        } else {
+          response = '⚠️ 请指定群号: /summary <群号>';
+        }
+        break;
+      }
+
+      case '/find': {
+        const keyword = parts.slice(1).join(' ');
+        if (!keyword) {
+          response = '⚠️ 请指定搜索关键词: /find <关键词>';
+        } else {
+          const matches: { groupId: number; nickname: string; text: string; time: string }[] = [];
+          for (const [gid, ctx] of this.groupContexts) {
+            for (const msg of ctx.recentMessages) {
+              if (msg.text.toLowerCase().includes(keyword.toLowerCase())) {
+                matches.push({
+                  groupId: gid,
+                  nickname: msg.nickname,
+                  text: msg.text.slice(0, 100),
+                  time: new Date(msg.timestamp).toLocaleString(),
+                });
+              }
+            }
+          }
+
+          if (matches.length === 0) {
+            response = `🔍 在所有已缓存的群聊记录中未找到 "${keyword}"。`;
+          } else {
+            const lines = matches.slice(0, 10).map(m =>
+              `📌 [群${m.groupId}] ${m.nickname} (${m.time}):\n   ${m.text}`
+            );
+            response = `🔍 找到 ${matches.length} 条关于 "${keyword}" 的记录：\n\n${lines.join('\n\n')}`;
+          }
+        }
+        break;
+      }
+
+      case '/daily': {
+        const today = new Date().toDateString();
+        const allMessages: string[] = [];
+
+        for (const [gid, ctx] of this.groupContexts) {
+          const todayMsgs = ctx.recentMessages.filter(m => new Date(m.timestamp).toDateString() === today);
+          if (todayMsgs.length > 0) {
+            allMessages.push(`\n── 群 ${gid} (${todayMsgs.length}条) ──`);
+            for (const m of todayMsgs.slice(-15)) {
+              allMessages.push(`[${new Date(m.timestamp).toLocaleTimeString()}] ${m.nickname}: ${m.text.slice(0, 80)}`);
+            }
+          }
+        }
+
+        if (allMessages.length === 0) {
+          response = '📭 今日暂无群聊记录。';
+        } else {
+          response = '🔄 正在生成今日摘要，请稍候...';
+          const sendFn = groupId
+            ? (msg: string) => conn.sendApiCall('send_group_msg', { group_id: groupId!, message: msg })
+            : (msg: string) => conn.sendApiCall('send_private_msg', { user_id: userId, message: msg });
+
+          const sessionId = this.getSessionId(selfId);
+          const session = await this.getOrCreateSession(sessionId, this.config.dedicatedPresetId);
+          this.activeSessions.set(sessionId, session);
+
+          const prompt = `请为以下今日群聊消息生成摘要：
+${allMessages.join('\n')}
+---
+请用中文回复，简要概述今日各群的主要讨论内容。`;
+
+          try {
+            const aiResponse = await this.collectResponse(session, sessionId, prompt);
+            if (aiResponse) {
+              await sendFn(aiResponse);
+            } else {
+              await sendFn('⚠️ 生成摘要失败，请稍后重试。');
+            }
+          } catch (err) {
+            console.error('[QQ] /daily error:', err);
+            await sendFn(`⚠️ 生成出错: ${String(err).slice(0, 100)}`).catch(() => {});
+          }
+          return;
+        }
+        break;
+      }
+
+      case '/stop-collect': {
+        const targetGroupId = parts[1] ? parseInt(parts[1]) : (groupId || 0);
+        if (targetGroupId > 0) {
+          this.groupContexts.delete(targetGroupId);
+          response = `⏹️ 已停止收集并清除群 ${targetGroupId} 的本地消息缓存。`;
+        } else {
+          response = '⚠️ 请指定群号: /stop-collect <群号>';
+        }
+        break;
+      }
 
       case '/stats':
         if (groupId) {
@@ -935,11 +1150,18 @@ class QQAIService {
         text += '\n[图片URL: ' + images.join(', ') + ']';
       }
 
-      // 添加到群上下文
-      this.addMessageToContext(groupId, userId, `User${userId}`, text);
+      // 添加到群上下文（无论是否为 owner，都静默记录）
+      const senderName = `User${userId}`;
+      this.addMessageToContext(groupId, userId, senderName, text);
 
       // 异步触发知识提取（不阻塞当前消息）
       this.maybeRefineContext(conn.selfId!, groupId);
+
+      // Owner-only 检查：群聊仅响应 owner，但非 owner 消息已被记录
+      if (!this.isOwner(userId)) {
+        console.log(`[QQ] Group message from non-owner ${userId} in group ${groupId} recorded but not responded`);
+        return;
+      }
 
       // 获取或创建 AI 会话
       const presetId = this.config.dedicatedPresetId;
@@ -996,6 +1218,12 @@ class QQAIService {
     conn: QQConnection,
     userId: number,
   ): Promise<void> {
+    // Owner-only 检查：私聊仅响应 owner
+    if (!this.isOwner(userId)) {
+      console.log(`[QQ] Private message from non-owner ${userId} ignored`);
+      return;
+    }
+
     const sessionId = this.getSessionId(conn.selfId!);
     return this.runQueue(sessionId, async () => {
       if (images.length > 0) {

@@ -1,5 +1,5 @@
-import React, { useEffect, useState, useCallback } from 'react';
-import { Bot, Wifi, WifiOff, Zap, Trophy, TrendingUp, BookOpen, RefreshCw, Play, Square } from 'lucide-react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
+import { Bot, Wifi, WifiOff, Zap, Trophy, TrendingUp, BookOpen, RefreshCw, Play, Square, QrCode } from 'lucide-react';
 
 const API_BASE = 'http://localhost:3000/api/qq';
 
@@ -27,6 +27,21 @@ interface WeeklyReport {
   totalCheckins: number;
 }
 
+interface LoginStatusResponse {
+  status: 'stopped' | 'installing' | 'waiting_scan' | 'scanned' | 'logged_in' | 'error';
+  qrcodeUrl?: string;
+  qrcodeBase64?: string;
+  nickname?: string;
+  selfId?: number;
+  error?: string;
+}
+
+interface QRCodeResponse {
+  qrcodeUrl?: string;
+  qrcodeBase64?: string;
+  message?: string;
+}
+
 export default function QQBotCard() {
   const [status, setStatus] = useState<QQStatus | null>(null);
   const [report, setReport] = useState<WeeklyReport | null>(null);
@@ -35,32 +50,101 @@ export default function QQBotCard() {
   const [expanded, setExpanded] = useState<string | null>(null);
   const [actionLoading, setActionLoading] = useState(false);
 
-  const fetchData = useCallback(async () => {
+  // 登录流程状态
+  const [loginStatus, setLoginStatus] = useState<LoginStatusResponse>({ status: 'stopped' });
+  const [qrCode, setQrCode] = useState<string>('');
+  const [qrLoading, setQrLoading] = useState(false);
+  const loginPollRef = useRef<NodeJS.Timeout | null>(null);
+  const qrPollRef = useRef<NodeJS.Timeout | null>(null);
+
+  const fetchStatus = useCallback(async () => {
     try {
-      setError(null);
-      const [statusRes, reportRes] = await Promise.all([
-        fetch(`${API_BASE}/status`),
-        fetch(`${API_BASE}/report/weekly`),
-      ]);
+      const statusRes = await fetch(`${API_BASE}/status`);
       if (statusRes.ok) setStatus(await statusRes.json());
-      if (reportRes.ok) setReport(await reportRes.json());
-      setLoading(false);
-    } catch (err) {
-      setError('Failed to fetch QQ bot data');
-      setLoading(false);
+    } catch {
+      // backend not running
     }
   }, []);
 
+  const fetchReport = useCallback(async () => {
+    try {
+      const reportRes = await fetch(`${API_BASE}/report/weekly`);
+      if (reportRes.ok) setReport(await reportRes.json());
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const fetchLoginStatus = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_BASE}/login-status`);
+      if (res.ok) {
+        const data: LoginStatusResponse = await res.json();
+        setLoginStatus(data);
+        if (data.status === 'logged_in') {
+          setError(null);
+          // 停止 QR 轮询
+          if (qrPollRef.current) {
+            clearInterval(qrPollRef.current);
+            qrPollRef.current = null;
+          }
+          fetchStatus();
+        }
+      }
+    } catch {
+      // backend not available
+    }
+  }, [fetchStatus]);
+
+  const fetchQRCode = useCallback(async () => {
+    if (qrLoading) return;
+    setQrLoading(true);
+    try {
+      const res = await fetch(`${API_BASE}/qrcode`);
+      if (res.ok) {
+        const data: QRCodeResponse = await res.json();
+        if (data.qrcodeBase64) {
+          setQrCode(data.qrcodeBase64);
+        } else if (data.qrcodeUrl) {
+          setQrCode(data.qrcodeUrl);
+        }
+      }
+    } catch {
+      // ignore — NapCat WebUI may not be ready yet
+    }
+    setQrLoading(false);
+  }, [qrLoading]);
+
+  const fetchData = useCallback(async () => {
+    setError(null);
+    await Promise.all([fetchStatus(), fetchReport(), fetchLoginStatus()]);
+    setLoading(false);
+  }, [fetchStatus, fetchReport, fetchLoginStatus]);
+
   const startService = async () => {
     setActionLoading(true);
+    setError(null);
+    setLoginStatus({ status: 'installing' });
     try {
       const res = await fetch(`${API_BASE}/start`, { method: 'POST' });
       const data = await res.json();
       if (data.success) {
-        setStatus((prev) => prev ? { ...prev, running: true } : null);
+        setLoginStatus({ status: data.stage || 'waiting_scan' });
+        // 开始轮询登录状态
+        if (loginPollRef.current) clearInterval(loginPollRef.current);
+        loginPollRef.current = setInterval(fetchLoginStatus, 3000);
+        // 开始轮询 QR 码
+        if (qrPollRef.current) clearInterval(qrPollRef.current);
+        qrPollRef.current = setInterval(fetchQRCode, 15000);
+        // 立即获取 QR 码
+        fetchQRCode();
+      } else {
+        setError(data.error || '启动失败');
+        setLoginStatus({ status: 'error', error: data.error });
       }
-    } catch {
-      // ignore
+    } catch (err: any) {
+      setError(`启动请求失败: ${err.message}`);
+      setLoginStatus({ status: 'error', error: err.message });
     }
     setActionLoading(false);
     fetchData();
@@ -72,7 +156,11 @@ export default function QQBotCard() {
       const res = await fetch(`${API_BASE}/stop`, { method: 'POST' });
       const data = await res.json();
       if (data.success) {
-        setStatus((prev) => prev ? { ...prev, running: false, accounts: [] } : null);
+        setStatus(null);
+        setLoginStatus({ status: 'stopped' });
+        setQrCode('');
+        if (loginPollRef.current) { clearInterval(loginPollRef.current); loginPollRef.current = null; }
+        if (qrPollRef.current) { clearInterval(qrPollRef.current); qrPollRef.current = null; }
       }
     } catch {
       // ignore
@@ -81,14 +169,18 @@ export default function QQBotCard() {
     fetchData();
   };
 
-  const isRunning = status?.running;
-  const hasOnlineAccount = status?.accounts?.some((a) => a.online);
-  const waitingForLogin = isRunning && !hasOnlineAccount;
+  const isRunning = loginStatus.status === 'installing' || loginStatus.status === 'waiting_scan' || loginStatus.status === 'scanned' || loginStatus.status === 'logged_in';
+  const hasOnlineAccount = loginStatus.status === 'logged_in' && status?.accounts?.some((a) => a.online);
+  const isInstalling = loginStatus.status === 'installing' || actionLoading;
 
   useEffect(() => {
     fetchData();
-    const interval = setInterval(fetchData, 30000);
-    return () => clearInterval(interval);
+    const statusInterval = setInterval(fetchData, 30000);
+    return () => {
+      clearInterval(statusInterval);
+      if (loginPollRef.current) clearInterval(loginPollRef.current);
+      if (qrPollRef.current) clearInterval(qrPollRef.current);
+    };
   }, [fetchData]);
 
   const toggleSection = (section: string) => {
@@ -139,7 +231,34 @@ export default function QQBotCard() {
           )}
         </div>
         <div style={{ display: 'flex', gap: '6px' }}>
-          {isRunning ? (
+          {isInstalling ? (
+            <button
+              disabled
+              style={{
+                background: 'none',
+                border: '1px solid #f59e0b',
+                color: '#f59e0b',
+                cursor: 'not-allowed',
+                padding: '2px 8px',
+                fontSize: '11px',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '6px',
+                opacity: 0.7,
+              }}
+              title="正在启动..."
+            >
+              <span style={{
+                display: 'inline-block',
+                width: '10px',
+                height: '10px',
+                border: '2px solid #f59e0b',
+                borderTopColor: 'transparent',
+                borderRadius: '50%',
+                animation: 'spin 0.8s linear infinite',
+              }} /> 启动中...
+            </button>
+          ) : isRunning ? (
             <button
               onClick={stopService}
               disabled={actionLoading}
@@ -204,21 +323,147 @@ export default function QQBotCard() {
           </div>
         )}
 
-        {error && (
+        {/* Installing State */}
+        {loginStatus.status === 'installing' && (
           <div
             style={{
-              padding: '10px',
-              backgroundColor: 'rgba(255,0,0,0.1)',
-              border: '1px solid #ff3333',
-              color: '#ff6666',
+              padding: '14px',
+              backgroundColor: 'rgba(245,158,11,0.08)',
+              border: '1px solid #f59e0b',
+              color: '#f59e0b',
               marginBottom: '10px',
+              textAlign: 'center',
+              fontSize: '12px',
             }}
           >
-            {error}
+            <div style={{
+              display: 'inline-block',
+              width: '16px',
+              height: '16px',
+              border: '2px solid #f59e0b',
+              borderTopColor: 'transparent',
+              borderRadius: '50%',
+              animation: 'spin 0.8s linear infinite',
+              marginBottom: '8px',
+              verticalAlign: 'middle',
+              marginRight: '8px',
+            }} />
+            正在下载/启动 NapCat 服务...
+            <div style={{ fontSize: '10px', color: '#888888', marginTop: '6px' }}>
+              首次启动需从 GitHub 下载 NapCat Shell (~60MB)，约需 1-2 分钟
+            </div>
           </div>
         )}
 
-        {waitingForLogin && (
+        {/* QR Code Section */}
+        {(loginStatus.status === 'waiting_scan' || loginStatus.status === 'scanned') && (
+          <div
+            style={{
+              padding: '12px',
+              backgroundColor: 'rgba(34,197,94,0.06)',
+              border: '1px solid #22c55e',
+              marginBottom: '10px',
+              textAlign: 'center',
+            }}
+          >
+            <div style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: '6px',
+              marginBottom: '10px',
+            }}>
+              <QrCode size={16} style={{ color: '#22c55e' }} />
+              <span style={{ color: '#22c55e', fontWeight: 600, fontSize: '12px' }}>
+                {loginStatus.status === 'scanned'
+                  ? '✅ 扫码成功！请在手机上确认登录'
+                  : '请用手机 QQ 扫描二维码登录'}
+              </span>
+            </div>
+
+            {qrCode ? (
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'center',
+                  alignItems: 'center',
+                  padding: '8px',
+                  backgroundColor: '#ffffff',
+                  borderRadius: '4px',
+                  maxWidth: '200px',
+                  margin: '0 auto',
+                }}
+              >
+                <img
+                  src={qrCode.startsWith('data:') ? qrCode : `data:image/png;base64,${qrCode}`}
+                  alt="QQ Login QR Code"
+                  style={{ width: '184px', height: '184px', imageRendering: 'pixelated' }}
+                  onError={(e) => {
+                    const target = e.target as HTMLImageElement;
+                    if (qrCode.startsWith('http')) {
+                      target.src = qrCode;
+                    } else {
+                      target.style.display = 'none';
+                    }
+                  }}
+                />
+              </div>
+            ) : (
+              <div style={{ color: '#888888', fontSize: '11px', padding: '12px' }}>
+                {qrLoading ? (
+                  <>
+                    <div style={{
+                      display: 'inline-block',
+                      width: '12px',
+                      height: '12px',
+                      border: '2px solid #888888',
+                      borderTopColor: 'transparent',
+                      borderRadius: '50%',
+                      animation: 'spin 0.8s linear infinite',
+                      verticalAlign: 'middle',
+                      marginRight: '6px',
+                    }} />
+                    正在获取二维码...
+                  </>
+                ) : (
+                  '二维码加载中，请稍候...'
+                )}
+              </div>
+            )}
+
+            <div style={{ fontSize: '10px', color: '#666666', marginTop: '8px' }}>
+              {loginStatus.status === 'scanned'
+                ? '请查看手机 QQ 并确认登录'
+                : '打开手机 QQ → 右上角 + → 扫一扫'}
+            </div>
+          </div>
+        )}
+
+        {/* Logged In State */}
+        {loginStatus.status === 'logged_in' && hasOnlineAccount && (
+          <div
+            style={{
+              padding: '10px',
+              backgroundColor: 'rgba(34,197,94,0.1)',
+              border: '1px solid #22c55e',
+              color: '#22c55e',
+              marginBottom: '10px',
+              fontSize: '12px',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '8px',
+            }}
+          >
+            <Wifi size={12} />
+            <span>
+              已登录: {loginStatus.nickname || status?.accounts?.[0]?.nickname || 'QQ用户'}
+              {' '}({loginStatus.selfId || status?.accounts?.[0]?.selfId || ''})
+            </span>
+          </div>
+        )}
+
+        {/* Plain "waiting for login" when QQ server is running but no QR yet */}
+        {isRunning && loginStatus.status !== 'waiting_scan' && loginStatus.status !== 'scanned' && loginStatus.status !== 'logged_in' && loginStatus.status !== 'installing' && (
           <div
             style={{
               padding: '10px',
@@ -229,7 +474,43 @@ export default function QQBotCard() {
               fontSize: '11px',
             }}
           >
-            正在等待 QQ 登录...请在弹出的 NapCat 命令行窗口中扫码
+            正在等待 QQ 登录...
+          </div>
+        )}
+
+        {/* Error State */}
+        {loginStatus.status === 'error' && (
+          <div
+            style={{
+              padding: '10px',
+              backgroundColor: 'rgba(255,0,0,0.1)',
+              border: '1px solid #ff3333',
+              color: '#ff6666',
+              marginBottom: '10px',
+              fontSize: '11px',
+              wordBreak: 'break-all',
+            }}
+          >
+            <div style={{ fontWeight: 600, marginBottom: '4px' }}>❌ 启动失败</div>
+            <div>{loginStatus.error || error || '未知错误'}</div>
+            <div style={{ marginTop: '6px', fontSize: '10px', color: '#888888' }}>
+              排查建议: 1) 检查网络连接 2) 可尝试手动运行 scripts/install-napcat.ps1
+            </div>
+          </div>
+        )}
+
+        {/* General error (non-login related) */}
+        {error && loginStatus.status !== 'error' && (
+          <div
+            style={{
+              padding: '10px',
+              backgroundColor: 'rgba(255,0,0,0.1)',
+              border: '1px solid #ff3333',
+              color: '#ff6666',
+              marginBottom: '10px',
+            }}
+          >
+            {error}
           </div>
         )}
 

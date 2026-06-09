@@ -4,6 +4,8 @@
   "wsPath": "/qq/ws",
   "accessToken": "",
   "dedicatedPresetId": "qq-tutor",
+  "ownerId": 0,
+  "ownerOnly": true,
   "maxGroupContextMessages": 20,
   "rateLimit": {
     "maxMessages": 5,
