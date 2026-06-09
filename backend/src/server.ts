@@ -567,14 +567,36 @@ async function startServer() {
       }
 
       // Step 5: 设置环境变量并启动
+      // QQ 版本目录 — 加入 PATH 确保 wrapper.node 能找到它的 DLL 依赖
+      const qqVersionDir = path.dirname(path.dirname(uninstallPath)); // e.g. D:\QQ
+      // 实际的版本资源目录
+      const qqResDir = path.join(qqDir, 'versions');
+      // 找最新的版本文件夹
+      let qqVersionResDir = qqDir; // fallback
+      if (await fs.pathExists(qqResDir)) {
+        const verDirs = (await fs.readdir(qqResDir)).sort().reverse();
+        const latestVer = verDirs.find(d => d.startsWith('9.9.'));
+        if (latestVer) {
+          qqVersionResDir = path.join(qqResDir, latestVer, 'resources', 'app');
+        }
+      }
+
+      // 用 NapCat 自带的 qqnt.json（verHash 正确），而不是项目外层的旧文件
+      const patchPkgPath = path.join(napcatDir, 'napcat', 'qqnt.json');
+
       const env: Record<string, string> = {
         ...process.env as Record<string, string>,
-        NAPCAT_PATCH_PACKAGE: path.join(napcatDir, 'qqnt.json'),
+        NAPCAT_PATCH_PACKAGE: patchPkgPath,
         NAPCAT_LOAD_PATH: loadNapCatPath,
         NAPCAT_INJECT_PATH: hookDll,
         NAPCAT_LAUNCHER_PATH: bootExe,
         NAPCAT_MAIN_PATH: mjsPath,
+        // 把 QQ 版本资源目录加入 PATH，确保 DLL 找得到
+        PATH: `${napcatDir};${qqVersionResDir};${qqDir};${process.env.PATH || ''}`,
       };
+
+      console.log('[QQ] Patch package:', patchPkgPath);
+      console.log('[QQ] QQ version res dir:', qqVersionResDir);
 
       napcatProcess = spawn(bootExe, [qqExePath, hookDll], {
         cwd: napcatDir,
