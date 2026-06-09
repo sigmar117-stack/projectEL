@@ -306,7 +306,8 @@ async function startServer() {
 
   // 确保 NapCat Shell (node.exe + napcat.mjs) 已安装
   async function ensureNapCatShell(): Promise<{ ok: boolean; error?: string }> {
-    const nodeExePath = path.join(workspaceCwd, 'napcat', 'node.exe');
+    const napcatDir = path.join(workspaceCwd, 'napcat');
+    const nodeExePath = path.join(napcatDir, 'node.exe');
     if (await fs.pathExists(nodeExePath)) {
       console.log('[QQ] NapCat Shell node.exe found');
       return { ok: true };
@@ -315,32 +316,78 @@ async function startServer() {
     console.log('[QQ] NapCat Shell not found, downloading...');
     qqLoginStatus = { status: 'installing' };
 
-    const installScript = path.join(workspaceCwd, 'scripts', 'install-napcat.ps1');
-    if (!(await fs.pathExists(installScript))) {
-      return { ok: false, error: '安装脚本 scripts/install-napcat.ps1 不存在' };
-    }
+    const zipPath = path.join(napcatDir, 'napcat-shell.zip');
+    const NAPCAT_VERSION = 'v4.18.4';
+    const downloadUrls = [
+      `https://gh-proxy.com/https://github.com/NapNeko/NapCatQQ/releases/download/${NAPCAT_VERSION}/NapCat.Shell.zip`,
+      `https://github.com/NapNeko/NapCatQQ/releases/download/${NAPCAT_VERSION}/NapCat.Shell.zip`,
+    ];
 
     try {
-      const result = spawnSync('powershell', [
+      // Step 1: Download zip using Node.js fetch (avoids PowerShell encoding issues)
+      let downloaded = false;
+      for (const url of downloadUrls) {
+        try {
+          console.log(`[QQ] Downloading NapCat Shell from: ${url}`);
+          const resp = await fetch(url, { signal: AbortSignal.timeout(120000) });
+          if (!resp.ok) {
+            console.warn(`[QQ] Download failed (HTTP ${resp.status}) from: ${url}`);
+            continue;
+          }
+          const buffer = Buffer.from(await resp.arrayBuffer());
+          await fs.writeFile(zipPath, buffer);
+          console.log(`[QQ] Downloaded ${buffer.length} bytes`);
+          downloaded = true;
+          break;
+        } catch (err: any) {
+          console.warn(`[QQ] Download error from ${url}: ${err.message}`);
+        }
+      }
+
+      if (!downloaded) {
+        return { ok: false, error: 'NapCat Shell 下载失败：所有镜像均不可达。请检查网络连接。' };
+      }
+
+      // Step 2: Extract with PowerShell Expand-Archive
+      // 用 -Command 传递路径避免 $PSScriptRoot 编码问题
+      const extractPsCmd = `Expand-Archive -Path '${zipPath.replace(/'/g, "''")}' -DestinationPath '${napcatDir.replace(/'/g, "''")}' -Force`;
+      console.log(`[QQ] Extracting: ${extractPsCmd}`);
+      const extractResult = spawnSync('powershell', [
         '-NoProfile',
         '-ExecutionPolicy', 'Bypass',
-        '-File', installScript,
+        '-Command', extractPsCmd,
       ], {
-        cwd: workspaceCwd,
-        timeout: 120000,
+        timeout: 60000,
         encoding: 'utf-8',
       });
 
-      if (result.error) {
-        return { ok: false, error: `NapCat Shell 安装失败: ${result.error.message}` };
+      if (extractResult.error) {
+        return { ok: false, error: `解压失败: ${extractResult.error.message}` };
       }
-      if (result.status !== 0) {
-        const errDetail = result.stderr || result.stdout || '';
-        return { ok: false, error: `NapCat Shell 安装失败 (exit ${result.status}): ${errDetail.slice(0, 300)}` };
+      if (extractResult.status !== 0) {
+        const errDetail = extractResult.stderr || extractResult.stdout || '';
+        return { ok: false, error: `解压失败 (exit ${extractResult.status}): ${errDetail.slice(0, 300)}` };
       }
 
+      // Step 3: Clean up zip
+      await fs.remove(zipPath).catch(() => {});
+
+      // Step 4: Verify node.exe
       if (!(await fs.pathExists(nodeExePath))) {
-        return { ok: false, error: 'NapCat Shell 安装完成但未找到 node.exe' };
+        // node.exe might be in a subfolder — try to find it
+        const shellDir = path.join(napcatDir, 'NapCat.Shell');
+        if (await fs.pathExists(shellDir)) {
+          const shellFiles = await fs.readdir(shellDir);
+          for (const f of shellFiles) {
+            await fs.move(path.join(shellDir, f), path.join(napcatDir, f), { overwrite: true });
+          }
+          await fs.remove(shellDir).catch(() => {});
+        }
+        if (!(await fs.pathExists(nodeExePath))) {
+          // List what we got for debugging
+          const topFiles = (await fs.readdir(napcatDir)).slice(0, 20).join(', ');
+          return { ok: false, error: `NapCat Shell 安装完成但未找到 node.exe。napcat 目录内容: ${topFiles}` };
+        }
       }
 
       console.log('[QQ] NapCat Shell installed successfully');
