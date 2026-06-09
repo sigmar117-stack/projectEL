@@ -307,16 +307,14 @@ async function startServer() {
   // 验证 NapCat 核心文件存在
   async function ensureNapCatReady(): Promise<{ ok: boolean; error?: string }> {
     const napcatDir = path.join(workspaceCwd, 'napcat');
-    const launcherPath = path.join(napcatDir, 'launcher-user.bat');
+    const bootExe = path.join(napcatDir, 'NapCatWinBootMain.exe');
+    const hookDll = path.join(napcatDir, 'NapCatWinBootHook.dll');
     const mjsPath = path.join(napcatDir, 'napcat.mjs');
-
-    if (!(await fs.pathExists(launcherPath))) {
-      return { ok: false, error: '缺少 napcat/launcher-user.bat' };
+    for (const f of [bootExe, hookDll, mjsPath]) {
+      if (!(await fs.pathExists(f))) {
+        return { ok: false, error: `缺少文件: ${f}` };
+      }
     }
-    if (!(await fs.pathExists(mjsPath))) {
-      return { ok: false, error: '缺少 napcat/napcat.mjs' };
-    }
-
     console.log('[QQ] NapCat core files OK');
     return { ok: true };
   }
@@ -502,10 +500,10 @@ async function startServer() {
     }
   });
 
-  // 启动 QQ 服务（非阻塞：立即返回，前端轮询 login-status）
+  // 启动 QQ 服务（从 Node.js 直接启动，绕过 bat 文件的中文编码问题）
   app.post('/api/qq/start', async (_req, res) => {
     try {
-      // 检查是否已登录（不是仅检查 adapter）
+      // 检查是否已登录
       if (qqLoginStatus.status === 'logged_in') {
         return res.json({ success: true, message: 'QQ 服务已登录运行中', stage: 'logged_in' });
       }
@@ -517,39 +515,84 @@ async function startServer() {
         return res.status(400).json({ success: false, error: '未找到 qq-bot-config.json 配置文件' });
       }
 
-      // Step 1: 验证 NapCat 核心文件存在
-      const readyResult = await ensureNapCatReady();
-      if (!readyResult.ok) {
-        qqLoginStatus = { status: 'error', error: readyResult.error };
-        return res.status(500).json({ success: false, error: readyResult.error, stage: 'error' });
+      const napcatDir = path.join(workspaceCwd, 'napcat');
+
+      // Step 1: 读取 QQ 安装路径（从注册表）
+      const qqUninstallKey = 'HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\QQ';
+      const regResult = spawnSync('reg', ['query', qqUninstallKey, '/v', 'UninstallString'], {
+        encoding: 'utf-8', timeout: 5000,
+      });
+      if (regResult.status !== 0 || !regResult.stdout) {
+        qqLoginStatus = { status: 'error', error: '未在注册表中找到 QQ 安装信息，请确认已安装 QQ' };
+        return res.status(400).json({ success: false, error: qqLoginStatus.error, stage: 'error' });
+      }
+      // 提取路径: "UninstallString    REG_SZ    D:\QQ\Uninstall.exe"
+      const match = regResult.stdout.match(/REG_SZ\s+(.+)/);
+      if (!match) {
+        qqLoginStatus = { status: 'error', error: '无法解析 QQ 安装路径' };
+        return res.status(400).json({ success: false, error: qqLoginStatus.error, stage: 'error' });
+      }
+      const uninstallPath = match[1].trim();
+      const qqDir = path.dirname(uninstallPath);
+      const qqExePath = path.join(qqDir, 'QQ.exe');
+      if (!(await fs.pathExists(qqExePath))) {
+        qqLoginStatus = { status: 'error', error: `QQ.exe 不存在: ${qqExePath}` };
+        return res.status(400).json({ success: false, error: qqLoginStatus.error, stage: 'error' });
+      }
+      console.log('[QQ] Found QQ.exe at:', qqExePath);
+
+      // Step 2: 验证 NapCat 核心文件
+      const bootExe = path.join(napcatDir, 'NapCatWinBootMain.exe');
+      const hookDll = path.join(napcatDir, 'NapCatWinBootHook.dll');
+      const mjsPath = path.join(napcatDir, 'napcat.mjs');
+      for (const f of [bootExe, hookDll, mjsPath]) {
+        if (!(await fs.pathExists(f))) {
+          qqLoginStatus = { status: 'error', error: `缺少文件: ${f}` };
+          return res.status(400).json({ success: false, error: qqLoginStatus.error, stage: 'error' });
+        }
       }
 
-      // Step 2: 初始化 QQ WebSocket 适配器
+      // Step 3: 写 loadNapCat.js（UTF-8 编码，避开 bat echo 的中文乱码）
+      // NapCat 会在 QQ 进程里 import 这个文件
+      const loadNapCatPath = path.join(napcatDir, 'loadNapCat.js');
+      // mjsPath 中的反斜杠转换为正斜杠，并转为 file:// URL
+      const mjsUrl = 'file:///' + mjsPath.replace(/\\/g, '/');
+      const loadNapCatContent = `(async () => {await import("${mjsUrl}")})()\n`;
+      await fs.writeFile(loadNapCatPath, loadNapCatContent, 'utf-8');
+      console.log('[QQ] Wrote loadNapCat.js ->', mjsUrl);
+
+      // Step 4: 初始化 QQ WebSocket 适配器
       if (!getQQServer()) {
         initQQAdapter(httpServer, getOrCreateSession, io, qqConfig, kbService, workspaceCwd);
       }
 
-      // Step 3: 用 launcher-user.bat 启动 NapCat（QQ 注入模式）
-      const napcatDir = path.join(workspaceCwd, 'napcat');
+      // Step 5: 设置环境变量并启动
+      const env: Record<string, string> = {
+        ...process.env as Record<string, string>,
+        NAPCAT_PATCH_PACKAGE: path.join(napcatDir, 'qqnt.json'),
+        NAPCAT_LOAD_PATH: loadNapCatPath,
+        NAPCAT_INJECT_PATH: hookDll,
+        NAPCAT_LAUNCHER_PATH: bootExe,
+        NAPCAT_MAIN_PATH: mjsPath,
+      };
 
-      napcatProcess = spawn('launcher-user.bat', [], {
+      napcatProcess = spawn(bootExe, [qqExePath, hookDll], {
         cwd: napcatDir,
-        shell: true,
+        env,
         stdio: 'ignore',
         detached: true,
       });
       napcatProcess.unref();
 
-      console.log('[QQ] NapCat spawned via launcher-user.bat (QQ injection mode)');
-      console.log('[QQ] QQ should open a login window. Please scan the QR code with your phone.');
+      console.log('[QQ] NapCat launched:', bootExe, qqExePath, hookDll);
+      console.log('[QQ] QQ login window should appear. Scan QR code with phone QQ.');
       qqLoginStatus = { status: 'waiting_scan' };
 
       // 写配置
       qqConfig.enabled = true;
       await fs.writeJson(qqConfigPath, qqConfig, { spaces: 2 });
 
-      // 立即返回，不等待 WebUI
-      res.json({ success: true, message: 'QQ 正在启动，请查看 QQ 登录窗口扫码', stage: 'waiting_scan' });
+      res.json({ success: true, message: 'QQ 正在启动，请扫描 QQ 登录窗口的二维码', stage: 'waiting_scan' });
     } catch (err: any) {
       qqLoginStatus = { status: 'error', error: err.message };
       res.status(500).json({ success: false, error: err.message, stage: 'error' });
