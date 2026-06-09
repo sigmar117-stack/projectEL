@@ -348,10 +348,7 @@ export default function QQBotCard() {
               verticalAlign: 'middle',
               marginRight: '8px',
             }} />
-            正在下载/启动 NapCat 服务...
-            <div style={{ fontSize: '10px', color: '#888888', marginTop: '6px' }}>
-              首次启动需从 GitHub 下载 NapCat Shell (~60MB)，约需 1-2 分钟
-            </div>
+            正在启动 QQ 和 NapCat 服务...
           </div>
         )}
 

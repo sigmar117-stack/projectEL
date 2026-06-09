@@ -304,97 +304,21 @@ async function startServer() {
     error?: string;
   } = { status: 'stopped' };
 
-  // 确保 NapCat Shell (node.exe + napcat.mjs) 已安装
-  async function ensureNapCatShell(): Promise<{ ok: boolean; error?: string }> {
+  // 验证 NapCat 核心文件存在
+  async function ensureNapCatReady(): Promise<{ ok: boolean; error?: string }> {
     const napcatDir = path.join(workspaceCwd, 'napcat');
-    const nodeExePath = path.join(napcatDir, 'node.exe');
-    if (await fs.pathExists(nodeExePath)) {
-      console.log('[QQ] NapCat Shell node.exe found');
-      return { ok: true };
+    const launcherPath = path.join(napcatDir, 'launcher-user.bat');
+    const mjsPath = path.join(napcatDir, 'napcat.mjs');
+
+    if (!(await fs.pathExists(launcherPath))) {
+      return { ok: false, error: '缺少 napcat/launcher-user.bat' };
+    }
+    if (!(await fs.pathExists(mjsPath))) {
+      return { ok: false, error: '缺少 napcat/napcat.mjs' };
     }
 
-    console.log('[QQ] NapCat Shell not found, downloading...');
-    qqLoginStatus = { status: 'installing' };
-
-    const zipPath = path.join(napcatDir, 'napcat-shell.zip');
-    const NAPCAT_VERSION = 'v4.18.4';
-    const downloadUrls = [
-      `https://gh-proxy.com/https://github.com/NapNeko/NapCatQQ/releases/download/${NAPCAT_VERSION}/NapCat.Shell.zip`,
-      `https://github.com/NapNeko/NapCatQQ/releases/download/${NAPCAT_VERSION}/NapCat.Shell.zip`,
-    ];
-
-    try {
-      // Step 1: Download zip using Node.js fetch (avoids PowerShell encoding issues)
-      let downloaded = false;
-      for (const url of downloadUrls) {
-        try {
-          console.log(`[QQ] Downloading NapCat Shell from: ${url}`);
-          const resp = await fetch(url, { signal: AbortSignal.timeout(120000) });
-          if (!resp.ok) {
-            console.warn(`[QQ] Download failed (HTTP ${resp.status}) from: ${url}`);
-            continue;
-          }
-          const buffer = Buffer.from(await resp.arrayBuffer());
-          await fs.writeFile(zipPath, buffer);
-          console.log(`[QQ] Downloaded ${buffer.length} bytes`);
-          downloaded = true;
-          break;
-        } catch (err: any) {
-          console.warn(`[QQ] Download error from ${url}: ${err.message}`);
-        }
-      }
-
-      if (!downloaded) {
-        return { ok: false, error: 'NapCat Shell 下载失败：所有镜像均不可达。请检查网络连接。' };
-      }
-
-      // Step 2: Extract with PowerShell Expand-Archive
-      // 用 -Command 传递路径避免 $PSScriptRoot 编码问题
-      const extractPsCmd = `Expand-Archive -Path '${zipPath.replace(/'/g, "''")}' -DestinationPath '${napcatDir.replace(/'/g, "''")}' -Force`;
-      console.log(`[QQ] Extracting: ${extractPsCmd}`);
-      const extractResult = spawnSync('powershell', [
-        '-NoProfile',
-        '-ExecutionPolicy', 'Bypass',
-        '-Command', extractPsCmd,
-      ], {
-        timeout: 60000,
-        encoding: 'utf-8',
-      });
-
-      if (extractResult.error) {
-        return { ok: false, error: `解压失败: ${extractResult.error.message}` };
-      }
-      if (extractResult.status !== 0) {
-        const errDetail = extractResult.stderr || extractResult.stdout || '';
-        return { ok: false, error: `解压失败 (exit ${extractResult.status}): ${errDetail.slice(0, 300)}` };
-      }
-
-      // Step 3: Clean up zip
-      await fs.remove(zipPath).catch(() => {});
-
-      // Step 4: Verify node.exe
-      if (!(await fs.pathExists(nodeExePath))) {
-        // node.exe might be in a subfolder — try to find it
-        const shellDir = path.join(napcatDir, 'NapCat.Shell');
-        if (await fs.pathExists(shellDir)) {
-          const shellFiles = await fs.readdir(shellDir);
-          for (const f of shellFiles) {
-            await fs.move(path.join(shellDir, f), path.join(napcatDir, f), { overwrite: true });
-          }
-          await fs.remove(shellDir).catch(() => {});
-        }
-        if (!(await fs.pathExists(nodeExePath))) {
-          // List what we got for debugging
-          const topFiles = (await fs.readdir(napcatDir)).slice(0, 20).join(', ');
-          return { ok: false, error: `NapCat Shell 安装完成但未找到 node.exe。napcat 目录内容: ${topFiles}` };
-        }
-      }
-
-      console.log('[QQ] NapCat Shell installed successfully');
-      return { ok: true };
-    } catch (err: any) {
-      return { ok: false, error: `NapCat Shell 安装异常: ${err.message}` };
-    }
+    console.log('[QQ] NapCat core files OK');
+    return { ok: true };
   }
 
   // 等待 NapCat WebUI 就绪
@@ -555,12 +479,11 @@ async function startServer() {
         return res.status(400).json({ success: false, error: '未找到 qq-bot-config.json 配置文件' });
       }
 
-      // Step 1: 确保 NapCat Shell 已安装
-      qqLoginStatus = { status: 'installing' };
-      const shellResult = await ensureNapCatShell();
-      if (!shellResult.ok) {
-        qqLoginStatus = { status: 'error', error: shellResult.error };
-        return res.status(500).json({ success: false, error: shellResult.error, stage: 'error' });
+      // Step 1: 验证 NapCat 核心文件存在
+      const readyResult = await ensureNapCatReady();
+      if (!readyResult.ok) {
+        qqLoginStatus = { status: 'error', error: readyResult.error };
+        return res.status(500).json({ success: false, error: readyResult.error, stage: 'error' });
       }
 
       // Step 2: 初始化 QQ WebSocket 适配器
@@ -568,52 +491,24 @@ async function startServer() {
         initQQAdapter(httpServer, getOrCreateSession, io, qqConfig, kbService, workspaceCwd);
       }
 
-      // Step 3: 启动 NapCat
-      const napcatBatPath = path.join(workspaceCwd, 'napcat', 'napcat.bat');
-      if (!(await fs.pathExists(napcatBatPath))) {
-        qqLoginStatus = { status: 'error', error: '未找到 napcat.bat' };
-        return res.status(400).json({ success: false, error: '未找到 napcat.bat', stage: 'error' });
-      }
+      // Step 3: 用 launcher-user.bat 启动 NapCat（QQ 注入模式，官方推荐）
+      const napcatDir = path.join(workspaceCwd, 'napcat');
 
-      // Kill 残留 NapCat node 进程
-      try {
-        spawnSync('taskkill', ['/F', '/IM', 'node.exe', '/FI', 'WINDOWTITLE eq NapCat*'], { stdio: 'ignore' });
-      } catch { /* ignore */ }
-
-      const napcatDir = path.dirname(napcatBatPath);
-      const nodeExePath = path.join(napcatDir, 'node.exe');
-
-      napcatProcess = spawn(nodeExePath, ['./index.js'], {
+      napcatProcess = spawn('launcher-user.bat', [], {
         cwd: napcatDir,
         shell: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: 'ignore',
+        detached: true,
       });
+      napcatProcess.unref();
 
-      let startupError = '';
-      napcatProcess.stderr?.on('data', (data: Buffer) => {
-        startupError += data.toString();
-        if (startupError.length > 2000) startupError = startupError.slice(-1000);
-      });
-
-      napcatProcess.on('error', (err) => {
-        console.error('[QQ] NapCat spawn error:', err.message);
-        startupError = err.message;
-      });
-
-      napcatProcess.on('exit', (code) => {
-        console.log(`[QQ] NapCat exited with code ${code}`);
-        if (napcatProcess) napcatProcess = null;
-      });
-
-      console.log('[QQ] NapCat spawned via node.exe (standalone mode)');
+      console.log('[QQ] NapCat spawned via launcher-user.bat (QQ injection mode)');
 
       // Step 4: 等待 NapCat WebUI 就绪
       qqLoginStatus = { status: 'waiting_scan' };
       const webuiReady = await waitForNapCatWebUI(30000);
       if (!webuiReady) {
-        const errMsg = startupError
-          ? `NapCat 启动失败: ${startupError.slice(0, 300)}`
-          : 'NapCat WebUI 启动超时（30s），请检查 napcat 目录下的 node.exe 是否完整。可尝试手动运行 scripts/install-napcat.ps1';
+        const errMsg = 'NapCat WebUI 启动超时（30s）。请确认 QQ 客户端已安装且版本 >= 9.9.15。';
         qqLoginStatus = { status: 'error', error: errMsg };
         return res.status(500).json({ success: false, error: errMsg, stage: 'error' });
       }
@@ -648,20 +543,11 @@ async function startServer() {
     try {
       stopQQAdapter();
 
-      // Kill NapCat node.exe 进程
-      if (napcatProcess) {
-        try {
-          spawnSync('taskkill', ['/PID', String(napcatProcess.pid), '/T', '/F'], { stdio: 'ignore' });
-        } catch {
-          // ignore
-        }
-        napcatProcess = null;
-      }
-
-      // 额外清理：kill 所有 NapCat 相关 node 进程
+      // Kill NapCat + QQ process tree
       try {
-        spawnSync('taskkill', ['/F', '/IM', 'node.exe', '/FI', 'MEMUSAGE gt 50000'], { stdio: 'ignore' });
+        spawnSync('taskkill', ['/F', '/IM', 'QQ.exe'], { stdio: 'ignore' });
       } catch { /* ignore */ }
+      napcatProcess = null;
 
       // 写配置
       if (qqConfig) {
