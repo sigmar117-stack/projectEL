@@ -474,6 +474,7 @@ class QQWebSocketServer {
     });
 
     this.wss.on('connection', (ws) => {
+      console.log('[QQ:OneBot] WebSocket connection received from NapCat');
       const conn = new QQConnection(ws);
 
       conn.onClose = () => {

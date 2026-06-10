@@ -53,7 +53,8 @@ export default function QQBotCard() {
   // 登录流程状态
   const [loginStatus, setLoginStatus] = useState<LoginStatusResponse>({ status: 'stopped' });
   const [qrCode, setQrCode] = useState<string>('');
-  const [qrLoading, setQrLoading] = useState(false);
+  const qrCodeRef = useRef('');
+  const qrLoadingRef = useRef(false);
   const loginPollRef = useRef<NodeJS.Timeout | null>(null);
   const qrPollRef = useRef<NodeJS.Timeout | null>(null);
 
@@ -81,6 +82,11 @@ export default function QQBotCard() {
       if (res.ok) {
         const data: LoginStatusResponse = await res.json();
         setLoginStatus(data);
+        // login-status 响应中也可能带有 QR 码，优先使用
+        if (data.qrcodeBase64 && !qrCodeRef.current) {
+          qrCodeRef.current = data.qrcodeBase64;
+          setQrCode(data.qrcodeBase64);
+        }
         if (data.status === 'logged_in') {
           setError(null);
           // 停止 QR 轮询
@@ -97,23 +103,25 @@ export default function QQBotCard() {
   }, [fetchStatus]);
 
   const fetchQRCode = useCallback(async () => {
-    if (qrLoading) return;
-    setQrLoading(true);
+    if (qrLoadingRef.current) return;
+    qrLoadingRef.current = true;
     try {
       const res = await fetch(`${API_BASE}/qrcode`);
       if (res.ok) {
         const data: QRCodeResponse = await res.json();
         if (data.qrcodeBase64) {
+          qrCodeRef.current = data.qrcodeBase64;
           setQrCode(data.qrcodeBase64);
         } else if (data.qrcodeUrl) {
+          qrCodeRef.current = data.qrcodeUrl;
           setQrCode(data.qrcodeUrl);
         }
       }
     } catch {
       // ignore — NapCat WebUI may not be ready yet
     }
-    setQrLoading(false);
-  }, [qrLoading]);
+    qrLoadingRef.current = false;
+  }, []);
 
   const fetchData = useCallback(async () => {
     setError(null);
@@ -121,12 +129,16 @@ export default function QQBotCard() {
     setLoading(false);
   }, [fetchStatus, fetchReport, fetchLoginStatus]);
 
-  const startService = async () => {
+  const startService = async (mode: 'qrcode' | 'quick' = 'qrcode') => {
     setActionLoading(true);
     setError(null);
     setLoginStatus({ status: 'installing' });
     try {
-      const res = await fetch(`${API_BASE}/start`, { method: 'POST' });
+      const res = await fetch(`${API_BASE}/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode }),
+      });
       const data = await res.json();
       if (data.success) {
         setLoginStatus({ status: data.stage || 'waiting_scan' });
@@ -159,6 +171,8 @@ export default function QQBotCard() {
         setStatus(null);
         setLoginStatus({ status: 'stopped' });
         setQrCode('');
+        qrCodeRef.current = '';
+        qrLoadingRef.current = false;
         if (loginPollRef.current) { clearInterval(loginPollRef.current); loginPollRef.current = null; }
         if (qrPollRef.current) { clearInterval(qrPollRef.current); qrPollRef.current = null; }
       }
@@ -279,25 +293,46 @@ export default function QQBotCard() {
               <Square size={10} fill="#ef4444" /> 停止
             </button>
           ) : (
-            <button
-              onClick={startService}
-              disabled={actionLoading}
-              style={{
-                background: 'none',
-                border: '1px solid #22c55e',
-                color: '#22c55e',
-                cursor: actionLoading ? 'not-allowed' : 'pointer',
-                padding: '2px 8px',
-                fontSize: '11px',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '4px',
-                opacity: actionLoading ? 0.5 : 1,
-              }}
-              title="启动 QQ 服务"
-            >
-              <Play size={10} fill="#22c55e" /> 启动
-            </button>
+            <>
+              <button
+                onClick={() => startService('qrcode')}
+                disabled={actionLoading}
+                style={{
+                  background: 'none',
+                  border: '1px solid #22c55e',
+                  color: '#22c55e',
+                  cursor: actionLoading ? 'not-allowed' : 'pointer',
+                  padding: '2px 8px',
+                  fontSize: '11px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                  opacity: actionLoading ? 0.5 : 1,
+                }}
+                title="扫码登录"
+              >
+                <QrCode size={10} /> 扫码
+              </button>
+              <button
+                onClick={() => startService('quick')}
+                disabled={actionLoading}
+                style={{
+                  background: 'none',
+                  border: '1px solid #f59e0b',
+                  color: '#f59e0b',
+                  cursor: actionLoading ? 'not-allowed' : 'pointer',
+                  padding: '2px 8px',
+                  fontSize: '11px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                  opacity: actionLoading ? 0.5 : 1,
+                }}
+                title="快速登录（需要先正常登录过 QQ）"
+              >
+                <Play size={10} fill="#f59e0b" /> 快速登录
+              </button>
+            </>
           )}
           <button
             onClick={fetchData}
@@ -407,7 +442,7 @@ export default function QQBotCard() {
               </div>
             ) : (
               <div style={{ color: '#888888', fontSize: '11px', padding: '12px' }}>
-                {qrLoading ? (
+                {qrLoadingRef.current ? (
                   <>
                     <div style={{
                       display: 'inline-block',
@@ -423,7 +458,28 @@ export default function QQBotCard() {
                     正在获取二维码...
                   </>
                 ) : (
-                  '二维码加载中，请稍候...'
+                  <div>
+                    <div style={{ marginBottom: '6px' }}>等待二维码...</div>
+                    <div style={{ fontSize: '10px', color: '#666' }}>
+                      如持续无二维码，请检查：
+                      <br/>1. QQ 登录窗口是否弹出（直接扫码）
+                      <br/>2. 后端控制台 [NapCat] / [QQ:QR] 日志
+                    </div>
+                    <button
+                      onClick={(e) => { e.stopPropagation(); fetchQRCode(); }}
+                      style={{
+                        marginTop: '8px',
+                        background: '#1a1a1a',
+                        border: '1px solid #444',
+                        color: '#aaa',
+                        cursor: 'pointer',
+                        padding: '2px 10px',
+                        fontSize: '10px',
+                      }}
+                    >
+                      手动重试获取二维码
+                    </button>
+                  </div>
                 )}
               </div>
             )}

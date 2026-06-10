@@ -292,9 +292,24 @@ async function startServer() {
   let qqConfig: any = null;
   const qqConfigPath = path.join(workspaceCwd, 'qq-bot-config.json');
 
-  // NapCat WebUI 地址和凭证
-  const NAPCAT_WEBUI_URL = 'http://127.0.0.1:6099';
-  const NAPCAT_WEBUI_TOKEN = '237e749a';
+  // NapCat WebUI 地址 — token 从 NapCat 实际使用的配置文件中动态读取
+  const NAPCAT_WEBUI_URL = 'http://localhost:6099'; // localhost 同时支持 IPv4/IPv6（NapCat host="::"）
+  let NAPCAT_WEBUI_TOKEN = '';
+  // NapCat 启动时的 cwd 和 config 路径（外层 napcat/config/webui.json）
+  const napcatWebuiConfigPath = path.join(workspaceCwd, 'napcat', 'config', 'webui.json');
+  try {
+    if (await fs.pathExists(napcatWebuiConfigPath)) {
+      const webuiConfig = await fs.readJson(napcatWebuiConfigPath);
+      NAPCAT_WEBUI_TOKEN = webuiConfig.token || '';
+      console.log('[QQ] WebUI token loaded from config:', NAPCAT_WEBUI_TOKEN ? 'OK' : 'MISSING');
+    }
+  } catch {
+    console.warn('[QQ] Failed to read WebUI config, QR code login may not work');
+  }
+  if (!NAPCAT_WEBUI_TOKEN) {
+    NAPCAT_WEBUI_TOKEN = 'b8aaf11839ec'; // fallback
+    console.warn('[QQ] Using fallback WebUI token');
+  }
 
   let qqLoginStatus: {
     status: 'stopped' | 'installing' | 'waiting_scan' | 'scanned' | 'logged_in' | 'error';
@@ -371,39 +386,150 @@ async function startServer() {
     });
   });
 
-  // 获取 QQ 登录 QR 码（从 NapCat WebUI 代理）
-  app.get('/api/qq/qrcode', async (_req, res) => {
+  // 诊断端点：检查 NapCat WebUI 可达性
+  app.get('/api/qq/webui-check', async (_req, res) => {
+    const diagnostics: any = {
+      webuiUrl: NAPCAT_WEBUI_URL,
+      tokenConfigured: !!NAPCAT_WEBUI_TOKEN,
+      tokenHint: NAPCAT_WEBUI_TOKEN ? `${NAPCAT_WEBUI_TOKEN.slice(0, 4)}...` : 'MISSING',
+      napcatProcessAlive: napcatProcess !== null,
+      checks: [],
+    };
+
+    // Check 1: basic connectivity (no auth)
     try {
-      const resp = await fetch(`${NAPCAT_WEBUI_URL}/api/auth/getQRCode`, {
-        headers: { 'Authorization': `Bearer ${NAPCAT_WEBUI_TOKEN}` },
-        signal: AbortSignal.timeout(5000),
+      const resp = await fetch(`${NAPCAT_WEBUI_URL}/api/auth/status`, {
+        signal: AbortSignal.timeout(3000),
       });
-      if (!resp.ok) {
-        return res.status(502).json({ error: '无法获取 QR 码', status: resp.status });
-      }
-      const data = await resp.json();
-      res.json({
-        qrcodeUrl: data?.qrcodeUrl || data?.url || '',
-        qrcodeBase64: data?.qrcodeBase64 || data?.base64 || data?.image || '',
-        message: data?.message || '',
+      diagnostics.checks.push({
+        endpoint: '/api/auth/status',
+        status: resp.status,
+        ok: resp.ok || resp.status === 401 || resp.status === 403,
+        note: resp.ok ? 'accessible (no auth needed)' : `HTTP ${resp.status} — WebUI is running`,
       });
     } catch (err: any) {
-      // 备用: 尝试其他 NapCat WebUI API 路径
+      diagnostics.checks.push({
+        endpoint: '/api/auth/status',
+        error: err.code || err.message,
+        ok: false,
+        note: 'WebUI may not be running on port 6099',
+      });
+    }
+
+    // Check 2: try with auth
+    if (NAPCAT_WEBUI_TOKEN) {
       try {
-        const resp2 = await fetch(`${NAPCAT_WEBUI_URL}/api/qrcode`, {
-          signal: AbortSignal.timeout(5000),
+        const resp = await fetch(`${NAPCAT_WEBUI_URL}/api/auth/getQRCode`, {
+          headers: { 'Authorization': `Bearer ${NAPCAT_WEBUI_TOKEN}` },
+          signal: AbortSignal.timeout(3000),
         });
-        if (resp2.ok) {
-          const data = await resp2.json();
+        diagnostics.checks.push({
+          endpoint: '/api/auth/getQRCode (with token)',
+          status: resp.status,
+          ok: resp.ok,
+          note: resp.ok ? 'QR code API works' : `HTTP ${resp.status}`,
+        });
+      } catch (err: any) {
+        diagnostics.checks.push({
+          endpoint: '/api/auth/getQRCode (with token)',
+          error: err.code || err.message,
+          ok: false,
+        });
+      }
+    }
+
+    // Check 3: try alternative API paths
+    const altPaths = ['/api/qrcode', '/api/login/qrcode', '/qrcode'];
+    for (const altPath of altPaths) {
+      try {
+        const resp = await fetch(`${NAPCAT_WEBUI_URL}${altPath}`, {
+          signal: AbortSignal.timeout(2000),
+        });
+        diagnostics.checks.push({
+          endpoint: altPath,
+          status: resp.status,
+          ok: resp.ok,
+          note: `HTTP ${resp.status}`,
+        });
+      } catch {
+        // skip unreachable alternatives
+      }
+    }
+
+    res.json(diagnostics);
+  });
+
+  // 获取 QQ 登录 QR 码（从 NapCat WebUI 代理，或直接读取缓存文件）
+  app.get('/api/qq/qrcode', async (_req, res) => {
+    const startTime = Date.now();
+
+    // 方案 A: 直接从磁盘读取 NapCat 生成的 qrcode.png（最可靠）
+    const qrcodePngPath = path.join(workspaceCwd, 'napcat', 'cache', 'qrcode.png');
+    try {
+      if (await fs.pathExists(qrcodePngPath)) {
+        const stat = await fs.stat(qrcodePngPath);
+        // 只返回最近 2 分钟内生成的文件（过期二维码无意义）
+        if (Date.now() - stat.mtimeMs < 120_000) {
+          const pngBuffer = await fs.readFile(qrcodePngPath);
+          const base64 = pngBuffer.toString('base64');
+          console.log('[QQ:QR] Read QR from file:', qrcodePngPath, 'size:', base64.length, 'bytes');
           return res.json({
-            qrcodeUrl: data?.url || data?.qrcodeUrl || '',
-            qrcodeBase64: data?.base64 || data?.image || data?.qrcodeBase64 || '',
-            message: data?.message || '',
+            qrcodeBase64: base64,
+            message: 'QR code from cache file',
           });
         }
-      } catch { /* ignore */ }
-      res.status(502).json({ error: `获取 QR 码失败: ${err.message}` });
+        console.log('[QQ:QR] Cache file too old, age:', Math.round((Date.now() - stat.mtimeMs) / 1000), 's');
+      } else {
+        console.log('[QQ:QR] No cache file at', qrcodePngPath);
+      }
+    } catch (err: any) {
+      console.warn('[QQ:QR] File read error:', err.message);
     }
+
+    // 方案 B: 尝试 NapCat WebUI API
+    const tryFetch = async (useAuth: boolean) => {
+      const headers: Record<string, string> = {};
+      if (useAuth && NAPCAT_WEBUI_TOKEN) {
+        headers['Authorization'] = `Bearer ${NAPCAT_WEBUI_TOKEN}`;
+      }
+      return fetch(`${NAPCAT_WEBUI_URL}/api/auth/getQRCode`, {
+        headers,
+        signal: AbortSignal.timeout(5000),
+      });
+    };
+
+    try {
+      let resp = await tryFetch(false);
+      if (resp.status === 401 || resp.status === 403) {
+        resp = await tryFetch(true);
+      }
+
+      if (resp.ok) {
+        const data = await resp.json();
+        console.log('[QQ:QR] API response keys:', Object.keys(data).join(', '));
+        // NapCat API 返回 { code: 0, message: "..." } — code 是状态码不是图片
+        // 也可能返回 { qrcodeBase64 / base64 / image / url }
+        const qrBase64 = data?.qrcodeBase64 || data?.base64 || data?.image || '';
+        const qrUrl = data?.qrcodeUrl || data?.url || '';
+        if (qrBase64 || qrUrl) {
+          console.log('[QQ:QR] Got QR from API, base64:', qrBase64.length, 'url:', qrUrl);
+          return res.json({ qrcodeBase64: qrBase64, qrcodeUrl: qrUrl });
+        }
+        // API 返回了但没有图片数据 — 已经尝试过文件方案，此处无额外信息
+        console.log('[QQ:QR] API responded but no image data. code:', data?.code, 'message:', data?.message);
+      }
+    } catch (err: any) {
+      console.log('[QQ:QR] API fetch failed:', err.code || err.message);
+    }
+
+    // 已尝试所有方案均失败
+    if (napcatProcess && !napcatProcess.killed) {
+      return res.json({ qrcodeBase64: '', message: 'QR 码尚未生成，请等待 QQ 登录窗口弹出' });
+    }
+    res.status(502).json({
+      error: '无法获取 QR 码',
+      hint: '请检查 QQ 登录窗口是否弹出，或访问 http://localhost:6099 查看 WebUI',
+    });
   });
 
   // 查询 QQ 登录状态
@@ -567,23 +693,91 @@ async function startServer() {
         initQQAdapter(httpServer, getOrCreateSession, io, qqConfig, kbService, workspaceCwd);
       }
 
-      // Step 5: 设置环境变量并启动
-      // QQ 版本目录 — 加入 PATH 确保 wrapper.node 能找到它的 DLL 依赖
-      const qqVersionDir = path.dirname(path.dirname(uninstallPath)); // e.g. D:\QQ
-      // 实际的版本资源目录
-      const qqResDir = path.join(qqDir, 'versions');
+      // Step 4.5: 确保 OneBot11 WebSocket 反向连接配置正确
+      const onebotConfigPath = path.join(napcatDir, 'config', 'onebot11.json');
+      const onebotAccountConfigPattern = /onebot11_\d+\.json$/;
+      const onebotWsClient = {
+        name: 'Snapshot Pi',
+        enable: true,
+        url: 'ws://127.0.0.1:3001/qq/ws',
+        reportSelfMessage: false,
+        token: '',
+      };
+      const onebotConfig = {
+        network: {
+          httpServers: [],
+          httpSseServers: [],
+          httpClients: [],
+          websocketServers: [],
+          websocketClients: [onebotWsClient],
+          plugins: [],
+        },
+        musicSignUrl: '',
+        enableLocalFile2Url: false,
+        parseMultMsg: false,
+        imageDownloadProxy: '',
+        timeout: { baseTimeout: 10000, uploadSpeedKBps: 256, downloadSpeedKBps: 256, maxTimeout: 1800000 },
+      };
+      // 写通用配置模板
+      await fs.writeJson(onebotConfigPath, onebotConfig, { spaces: 2 });
+      console.log('[QQ] OneBot11 config written to:', onebotConfigPath);
+      // 同时更新所有已有账号的专属配置
+      try {
+        const configDir = path.join(napcatDir, 'config');
+        const configFiles = await fs.readdir(configDir);
+        for (const file of configFiles) {
+          if (onebotAccountConfigPattern.test(file)) {
+            const accountConfigPath = path.join(configDir, file);
+            await fs.writeJson(accountConfigPath, onebotConfig, { spaces: 2 });
+            console.log('[QQ] OneBot11 account config updated:', file);
+          }
+        }
+      } catch (err) {
+        console.warn('[QQ] Failed to update account-specific OneBot configs:', err);
+      }
+
+      // Step 5: 同步 qqnt.json 的 verHash 与本地 QQ 安装一致（防止风控）
+      // QQ 版本资源目录
+      const qqVersionResDir = path.join(qqDir, 'versions');
       // 找最新的版本文件夹
-      let qqVersionResDir = qqDir; // fallback
-      if (await fs.pathExists(qqResDir)) {
-        const verDirs = (await fs.readdir(qqResDir)).sort().reverse();
+      let qqAppDir = qqDir; // fallback
+      if (await fs.pathExists(qqVersionResDir)) {
+        const verDirs = (await fs.readdir(qqVersionResDir)).sort().reverse();
         const latestVer = verDirs.find(d => d.startsWith('9.9.'));
         if (latestVer) {
-          qqVersionResDir = path.join(qqResDir, latestVer, 'resources', 'app');
+          qqAppDir = path.join(qqVersionResDir, latestVer, 'resources', 'app');
         }
       }
 
-      // 用 NapCat 自带的 qqnt.json（verHash 正确），使用无中文路径
-      const safePatchPkg = path.join(napcatSafeDir, 'napcat', 'qqnt.json');
+      // 从 QQ 安装目录读取真实的 qqnt.json 以获取正确 verHash
+      const qqOwnQqntPath = path.join(qqAppDir, 'qqnt.json');
+      let patchQqntPath = path.join(napcatSafeDir, 'napcat', 'qqnt.json'); // inner shell as base
+      if (await fs.pathExists(qqOwnQqntPath)) {
+        try {
+          const qqOwnQqnt = await fs.readJson(qqOwnQqntPath);
+          const realVerHash = qqOwnQqnt.verHash;
+          const realVersion = qqOwnQqnt.version;
+          console.log('[QQ] Local QQ verHash:', realVerHash, 'version:', realVersion);
+
+          // 基于 NapCat 内置 qqnt.json 模板，只替换 verHash/version 为本地真实值
+          const innerQqntPath = path.join(napcatDir, 'napcat', 'qqnt.json');
+          if (await fs.pathExists(innerQqntPath)) {
+            const innerQqnt = await fs.readJson(innerQqntPath);
+            innerQqnt.verHash = realVerHash;
+            innerQqnt.version = realVersion;
+            // 把修正后的 qqnt.json 写到外层 config 目录供 NapCat 使用
+            const customQqntPath = path.join(napcatDir, 'config', 'qqnt.json');
+            await fs.writeJson(customQqntPath, innerQqnt, { spaces: 2 });
+            patchQqntPath = path.join(napcatSafeDir, 'config', 'qqnt.json');
+            console.log('[QQ] Patched qqnt.json with real verHash:', realVerHash, '->', patchQqntPath);
+          }
+        } catch (err) {
+          console.warn('[QQ] Failed to sync verHash from QQ installation:', err);
+        }
+      }
+
+      // 用 verHash 已对齐的 qqnt.json
+      const safePatchPkg = patchQqntPath;
       const safeLoadNapCat = path.join(napcatSafeDir, 'loadNapCat.js');
       const safeHookDll = path.join(napcatSafeDir, 'NapCatWinBootHook.dll');
       const safeBootExe = path.join(napcatSafeDir, 'NapCatWinBootMain.exe');
@@ -595,21 +789,59 @@ async function startServer() {
         NAPCAT_INJECT_PATH: safeHookDll,
         NAPCAT_LAUNCHER_PATH: safeBootExe,
         NAPCAT_MAIN_PATH: safeMjsPath,
-        // 把 napcat 和 QQ 版本目录加入 PATH
-        PATH: `${napcatSafeDir};${qqVersionResDir};${qqDir};${process.env.PATH || ''}`,
+        // 把 napcat 和 QQ 版本资源目录加入 PATH
+        PATH: `${napcatSafeDir};${qqAppDir};${qqDir};${process.env.PATH || ''}`,
       };
 
       console.log('[QQ] Patch package:', safePatchPkg);
-      console.log('[QQ] QQ version res dir:', qqVersionResDir);
+      console.log('[QQ] QQ app dir:', qqAppDir);
       console.log('[QQ] Safe napcat dir:', napcatSafeDir);
 
-      napcatProcess = spawn(bootExe, [qqExePath, hookDll], {
+      // 登录模式：qrcode / quick(-q 参数)
+      const loginMode = _req.body?.mode === 'quick' ? 'quick' : 'qrcode';
+      const qqNumber = qqConfig.ownerId && qqConfig.ownerId !== 0 ? String(qqConfig.ownerId) : '';
+      const spawnArgs = [qqExePath, hookDll];
+      // 始终更新 autoLoginAccount（方便下次自动检测）
+      if (qqNumber) {
+        try {
+          const webuiPath = path.join(napcatDir, 'config', 'webui.json');
+          if (await fs.pathExists(webuiPath)) {
+            const webuiConfig = await fs.readJson(webuiPath);
+            webuiConfig.autoLoginAccount = qqNumber;
+            await fs.writeJson(webuiPath, webuiConfig, { spaces: 2 });
+            console.log('[QQ] Updated autoLoginAccount to:', qqNumber);
+          }
+        } catch (e) { /* ignore */ }
+      }
+      if (qqNumber && loginMode === 'quick') {
+        spawnArgs.push('-q', qqNumber);
+        console.log('[QQ] Quick login mode with -q', qqNumber);
+      } else {
+        console.log('[QQ] QR code mode — adapters will initialize during wait period');
+      }
+
+      napcatProcess = spawn(bootExe, spawnArgs, {
         cwd: napcatSafeDir,
         env,
-        stdio: 'ignore',
+        stdio: ['ignore', 'pipe', 'pipe'],
         detached: true,
       });
       napcatProcess.unref();
+
+      // 捕获 NapCat 输出到后端控制台，便于诊断启动问题
+      napcatProcess.stdout?.on('data', (chunk: Buffer) => {
+        console.log('[NapCat]', chunk.toString('utf-8').trim());
+      });
+      napcatProcess.stderr?.on('data', (chunk: Buffer) => {
+        console.error('[NapCat:err]', chunk.toString('utf-8').trim());
+      });
+      napcatProcess.on('error', (err: Error) => {
+        console.error('[NapCat:error]', err.message);
+      });
+      napcatProcess.on('close', (code: number | null) => {
+        console.log('[NapCat:close] Exited with code:', code);
+        napcatProcess = null;
+      });
 
       console.log('[QQ] NapCat launched:', bootExe, qqExePath, hookDll);
       console.log('[QQ] QQ login window should appear. Scan QR code with phone QQ.');
